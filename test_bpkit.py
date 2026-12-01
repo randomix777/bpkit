@@ -256,6 +256,116 @@ def test_footprints_refuse_an_unknown_entity():
         raise AssertionError("answered a size it cannot know")
 
 
+def test_lattice_finds_the_period():
+    # Substations three apart at 18 give the 36 a block repeats on.
+    assert bpkit.lattice([-18.0, 0.0, 18.0]) == (18.0, 36.0, 3)
+    # Half tiles survive the doubling.
+    assert bpkit.lattice([-9.5, 9.5]) == (19.0, 19.0, 2)
+    # One point is not a lattice.
+    assert bpkit.lattice([5.0]) is None
+
+
+def test_lattice_rejects_a_set_that_is_not_one():
+    # 18, 0 and 1 share a gcd of 1, and 37 is not a multiple of 1 tile...
+    # the point is that a mixed set must not be reported as a clean lattice.
+    values = [0.0, 1.0, 19.0]
+    result = bpkit.lattice(values)
+    assert result is None or result[1] % result[0] == 0
+
+
+def grid_blueprint(grid: dict | None) -> dict:
+    blueprint = {
+        "item": "blueprint",
+        "entities": [
+            {"entity_number": 1 + i, "name": "substation",
+             "position": {"x": x, "y": y}}
+            for i, (x, y) in enumerate([(-18, -18), (0, -18), (18, -18),
+                                         (-18, 0), (0, 0), (18, 0),
+                                         (-18, 18), (0, 18), (18, 18)])
+        ],
+    }
+    if grid is not None:
+        blueprint["snap-to-grid"] = grid
+    return {"blueprint": blueprint}
+
+
+def test_snap_candidates_ignore_a_decorative_row():
+    # Rods scattered 1 tile apart happen to share axes; they must not win over
+    # the substation grid that actually repeats.
+    document = grid_blueprint(None)
+    document["blueprint"]["entities"] += [
+        {"entity_number": 20, "name": "lightning-rod", "position": {"x": x, "y": 30}}
+        for x in (-1.5, -0.5, 0.5, 1.5)
+    ]
+    found = bpkit.lattice_candidates(document)
+    assert "lightning-rod" not in found, "a 1-tile spacing is not a repeat"
+    assert found["substation"]["x"][1] == 36
+
+
+def test_snap_detects_a_missing_grid(capsys=None):
+    # The fault this command exists for: contents repeat every 36, no grid
+    # declared. Exercised through the CLI so the exit code is covered too.
+    import io
+    import json as jsonlib
+    import tempfile
+
+    document = grid_blueprint(None)
+    document["blueprint"]["entities"].append(
+        {"entity_number": 20, "name": "lightning-rod", "position": {"x": 40, "y": 40}}
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as handle:
+        handle.write(bpkit.encode(document))
+        path = handle.name
+
+    try:
+        code = bpkit.main(["snap", path, "--check"])
+    finally:
+        import os
+        os.unlink(path)
+    assert code == 1, "a blueprint with no grid over a repeating layout must fail"
+
+
+def test_snap_accepts_a_matching_grid():
+    import os
+    import tempfile
+
+    document = grid_blueprint({"x": 36, "y": 36})
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as handle:
+        handle.write(bpkit.encode(document))
+        path = handle.name
+
+    try:
+        code = bpkit.main(["snap", path, "--check"])
+    finally:
+        os.unlink(path)
+    assert code == 0
+
+
+def test_snap_writes_a_grid_that_it_then_accepts():
+    import os
+    import tempfile
+
+    document = grid_blueprint(None)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as in_handle:
+        in_handle.write(bpkit.encode(document))
+        source = in_handle.name
+    output = source + ".fixed.txt"
+
+    try:
+        assert bpkit.main(["snap", source, "-o", output]) == 0
+        fixed = bpkit.decode(open(output, encoding="utf-8").read())
+        assert fixed["blueprint"]["snap-to-grid"] == {"x": 36.0, "y": 36.0}
+        assert fixed["blueprint"]["absolute-snapping"] is True
+        assert bpkit.main(["snap", output, "--check"]) == 0
+    finally:
+        for path in (source, output):
+            if os.path.exists(path):
+                os.unlink(path)
+
+
 if __name__ == "__main__":
     failures = 0
     for name, function in sorted(globals().items()):

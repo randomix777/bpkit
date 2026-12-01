@@ -52,6 +52,37 @@ python bpkit.py replace bp.txt --from substation --to accumulator \
     --data ../factorio-blueprint-editor/packages/exporter/data/output/data.json
 ```
 
+## Checking the snap grid
+
+A blueprint that repeats on a lattice but declares no `snap-to-grid` drifts a
+little on every paste: the game falls back to the bounding box, which is
+normally larger than the lattice because corner entities overhang it. Two
+tiles of drift per copy is enough to land a lightning rod on its neighbour.
+
+`snap` measures the lattice from the entity positions and compares it with
+what the blueprint declares:
+
+```sh
+python bpkit.py snap base.txt --data data.json           # fix it
+python bpkit.py snap base.txt --check                    # report only, exit 1
+```
+
+```text
+bounds: 40 x 42 tiles  (x -20..19, y -21..20)
+  substation: x every 18 (span 36, 3 stops), y every 18 (span 36, 3 stops)
+  roboport: x every 36 (span 36, 2 stops), y every 36 (span 36, 2 stops)
+
+declared snap-to-grid: none
+  x: no snap grid declared, but the contents repeat every 36 tiles while the
+     bounds are 40 - copies would drift 4 each
+  y: no snap grid declared, but the contents repeat every 36 tiles while the
+     bounds are 42 - copies would drift 6 each
+```
+
+The fix writes `snap-to-grid` 36x36 with absolute snapping, so copies step
+exactly one block. A bounds/period mismatch on its own is not reported as a
+fault: a blueprint is normally wider than the lattice it repeats on.
+
 ## Quality scopes
 
 `quality` appears on entities, on item filters, on icons, on circuit signals,

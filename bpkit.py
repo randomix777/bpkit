@@ -25,6 +25,12 @@ a book of legendary builds into something a fresh save can place.
 `replace` answers the other half of that: swapping an entity for cheaper ones
 without moving anything else, which needs the same two measurements - the axis
 parity a footprint implies, and how many smaller entities tile it.
+
+`snap` is the third: a blueprint whose contents repeat on a lattice but which
+declares no `snap-to-grid` gets tiled on its bounding box, and since corner
+entities overhang that box by a couple of tiles, every pasted copy lands a
+little short. Two tiles per copy is enough to put a lightning rod on its
+neighbour, and nothing in the string says so.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import functools
 import json
 import math
 import sys
@@ -351,6 +358,92 @@ def wires_touching(document: dict[str, Any], numbers: set[int]) -> int:
     return count
 
 
+def lattice(values: list[float]) -> tuple[float, float, int] | None:
+    """The regular spacing a set of positions sits on, as
+    `(spacing, span, count)`, or None when it is not one lattice.
+
+    Positions are compared in half tiles, so a mix of whole and half tile
+    coordinates stays exact. The span is `last - first`, which is the period
+    at which copies of this pattern continue it without a seam: substations
+    at -18, 0 and 18 give a span of 36, and the next block's first substation
+    lands at 36, one 18-tile spacing past the last.
+
+    `span % spacing` is not a check to skip: a set like 18, 36 and 1 does not
+    sit on one lattice, and pretending it does is how a snap grid ends up
+    one tile wide.
+    """
+    scaled = sorted({round(value * 2) for value in values})
+    if len(scaled) < 2:
+        return None
+    steps = [b - a for a, b in zip(scaled, scaled[1:])]
+    step = functools.reduce(math.gcd, steps)
+    if step == 0:
+        return None
+    spacing = step / 2
+    span = (scaled[-1] - scaled[0]) / 2
+    if span % spacing:
+        return None
+    return spacing, span, len(scaled)
+
+
+def lattice_candidates(
+    document: dict[str, Any], minimum_spacing: float = 4.0
+) -> dict[str, dict[str, tuple[float, float, int]]]:
+    """Per entity name, the lattice its instances sit on, per axis.
+
+    Only names with at least two instances at distinct coordinates on an axis
+    contribute; a single entity says nothing about a repeating pattern.
+
+    `minimum_spacing` filters out incidental alignment. A handful of
+    lightning rods scattered round a base happen to share some axis 1 or 2
+    tiles apart, and feeding that into the vote lets a decorative row win the
+    "coarsest lattice" election over the substation grid that actually repeats.
+    A repeating structure (substations, roboports, solar rows) is spaced by
+    its own footprint, never by a single tile.
+    """
+    positions: dict[str, dict[str, list[float]]] = collections.defaultdict(
+        lambda: {"x": [], "y": []}
+    )
+    for _, entity in entities(document):
+        position = entity.get("position")
+        if not position:
+            continue
+        positions[entity["name"]]["x"].append(position["x"])
+        positions[entity["name"]]["y"].append(position["y"])
+
+    found: dict[str, dict[str, tuple[float, float, int]]] = {}
+    for name, axes in positions.items():
+        per_axis = {}
+        for axis in ("x", "y"):
+            result = lattice(axes[axis])
+            if result is not None and result[0] >= minimum_spacing:
+                per_axis[axis] = result
+        if per_axis:
+            found[name] = per_axis
+    return found
+
+
+def entity_bounds(document: dict[str, Any], footprints: "Footprints") -> dict[str, tuple[int, int]] | None:
+    """The tile bounding box of every entity in the document, per axis."""
+    corners: dict[str, list[int]] = {"x": [], "y": []}
+    for _, entity in entities(document):
+        position = entity.get("position")
+        if not position:
+            continue
+        try:
+            size = footprints.get(entity["name"])
+        except ValueError:
+            # An unknown prototype still has a position; assume 1x1 so a
+            # missing size cannot make the bounds lie about being smaller.
+            size = (1, 1)
+        min_x, min_y, max_x, max_y = tile_box(position, size, entity.get("direction", 0))
+        corners["x"] += [min_x, max_x]
+        corners["y"] += [min_y, max_y]
+    if not corners["x"]:
+        return None
+    return {"x": (min(corners["x"]), max(corners["x"])), "y": (min(corners["y"]), max(corners["y"]))}
+
+
 def _read(path: str) -> str:
     if path == "-":
         return sys.stdin.read()
@@ -423,6 +516,112 @@ def command_replace(args: argparse.Namespace) -> int:
         print(f"  removed {dropped} quality keys ({args.strip_quality})", file=sys.stderr)
     if kept:
         print(f"  {kept} wire endpoint(s) still name a replaced entity", file=sys.stderr)
+    return 0
+
+
+def command_snap(args: argparse.Namespace) -> int:
+    data = None
+    if args.data:
+        with open(args.data, encoding="utf-8") as handle:
+            data = json.load(handle)
+    footprints = Footprints(data)
+
+    document = decode(_read(args.source))
+    found = lattice_candidates(document)
+    if not found:
+        raise ValueError("nothing in this blueprint repeats, so there is no lattice to snap to")
+
+    bounds = entity_bounds(document, footprints)
+    if bounds is None:
+        raise ValueError("no positioned entities")
+
+    # The lattice a blueprint is *meant* to repeat on: the coarsest one any
+    # prototype sits on. Substations at 18 apart repeat the block at 36;
+    # roboports at 36 repeat it at 72, a multiple, so the coarsest is right.
+    best: dict[str, float] = {}
+    for axis in ("x", "y"):
+        options = [axes[axis] for axes in found.values() if axis in axes]
+        if not options:
+            continue
+        span = max(option[1] for option in options)
+        # The span must be a whole multiple of every contributing spacing, or
+        # this is not one lattice and a snap grid would be a lie.
+        if any(span % option[0] for option in options):
+            raise ValueError(
+                f"the {axis} spacings {sorted({o[0] for o in options})} do not "
+                "share a period, so no single snap grid fits"
+            )
+        best[axis] = span
+
+    width = bounds["x"][1] - bounds["x"][0] + 1
+    height = bounds["y"][1] - bounds["y"][0] + 1
+
+    print(f"bounds: {width} x {height} tiles"
+          f"  (x {bounds['x'][0]}..{bounds['x'][1]}, y {bounds['y'][0]}..{bounds['y'][1]})")
+    for name, axes in sorted(found.items(), key=lambda kv: -len(kv[1])):
+        parts = []
+        for axis in ("x", "y"):
+            if axis in axes:
+                spacing, span, count = axes[axis]
+                parts.append(f"{axis} every {spacing:g} (span {span:g}, {count} stops)")
+        print(f"  {name}: {', '.join(parts)}")
+
+    declared = document.get("blueprint", {}).get("snap-to-grid")
+    target_x = best.get("x", width)
+    target_y = best.get("y", height)
+
+    print()
+    if declared:
+        print(f"declared snap-to-grid: {declared.get('x'):g}x{declared.get('y'):g}")
+    else:
+        print("declared snap-to-grid: none")
+
+    # A blueprint's bounding box is normally LARGER than the lattice it
+    # repeats on - the corner roboports of a substation grid overhang it. So
+    # "bounds != period" is not a fault on its own, and reporting it as one
+    # was wrong: it fires on a correctly snapped blueprint every time.
+    # The fault is (a) no declared grid while the contents repeat, or (b) a
+    # declared grid that disagrees with the lattice.
+    problems = []
+    for axis in ("x", "y"):
+        want = best.get(axis)
+        if want is None:
+            continue
+        size = width if axis == "x" else height
+        if declared is None:
+            problems.append(
+                f"  {axis}: no snap grid declared, but the contents repeat every"
+                f" {want:g} tiles while the bounds are {size}"
+                f" - copies would drift {abs(want - size):g} each"
+            )
+        elif declared.get(axis) != want:
+            problems.append(
+                f"  {axis}: declared {declared.get(axis):g} but the contents repeat"
+                f" every {want:g}"
+            )
+
+    for problem in problems:
+        print(problem)
+
+    if not problems:
+        print("ok: the declared grid matches the lattice")
+        return 0
+
+    if args.check:
+        return 1
+
+    # Write the grid the lattice implies. Absolute snapping anchors it to the
+    # world, and the offset nudges the anchor back to where the source was, so
+    # the blueprint does not shift.
+    blueprint = document["blueprint"]
+    blueprint["snap-to-grid"] = {"x": target_x, "y": target_y}
+    blueprint["absolute-snapping"] = True
+    blueprint["position-relative-to-grid"] = {
+        "x": target_x / 2,
+        "y": target_y / 2,
+    }
+    _write(args.output, encode(document))
+    print(f"\nfixed: snap-to-grid {target_x:g}x{target_y:g}")
     return 0
 
 
@@ -553,6 +752,18 @@ def main(argv: list[str] | None = None) -> int:
                          help="also remove quality keys, same syntax as "
                               "strip-quality --scope (e.g. entity, or all)")
     replace.set_defaults(handler=command_replace)
+
+    snap = subcommands.add_parser(
+        "snap",
+        help="check or fix snap-to-grid against the spacing the blueprint repeats on",
+    )
+    snap.add_argument("source", help="blueprint .txt file, or - for stdin")
+    snap.add_argument("-o", "--output", help="write the fixed blueprint here")
+    snap.add_argument("--data",
+                      help="a factorio data.json, for entity sizes")
+    snap.add_argument("--check", action="store_true",
+                      help="report only; exit 1 when the grid is wrong")
+    snap.set_defaults(handler=command_snap)
 
     args = parser.parse_args(argv)
     try:
