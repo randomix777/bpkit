@@ -535,23 +535,24 @@ def command_snap(args: argparse.Namespace) -> int:
     if bounds is None:
         raise ValueError("no positioned entities")
 
-    # The lattice a blueprint is *meant* to repeat on: the coarsest one any
-    # prototype sits on. Substations at 18 apart repeat the block at 36;
-    # roboports at 36 repeat it at 72, a multiple, so the coarsest is right.
+    # The lattice a blueprint is *meant* to repeat on: the coarsest span any
+    # prototype sits on. Substations at 18 apart span 36; roboports at 36
+    # span 36. A row of rods spaced 17 spans 34 and is not a multiple of 18
+    # - and it does not need to be. The rods are contents, not structure:
+    # they repeat with the blueprint whatever their own spacing, because the
+    # 36-tile copy step carries them along. Requiring every spacing to divide
+    # the span made a perfectly tileable blueprint fail its own check, which
+    # is the bug this branch replaces.
+    #
+    # So the vote is over the spans, and the largest is the period. A span
+    # that is not a multiple of another is still fine; it just means that
+    # prototype does not itself line up with the period, which is legal.
     best: dict[str, float] = {}
     for axis in ("x", "y"):
         options = [axes[axis] for axes in found.values() if axis in axes]
         if not options:
             continue
-        span = max(option[1] for option in options)
-        # The span must be a whole multiple of every contributing spacing, or
-        # this is not one lattice and a snap grid would be a lie.
-        if any(span % option[0] for option in options):
-            raise ValueError(
-                f"the {axis} spacings {sorted({o[0] for o in options})} do not "
-                "share a period, so no single snap grid fits"
-            )
-        best[axis] = span
+        best[axis] = max(option[1] for option in options)
 
     width = bounds["x"][1] - bounds["x"][0] + 1
     height = bounds["y"][1] - bounds["y"][0] + 1
