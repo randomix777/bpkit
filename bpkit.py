@@ -21,6 +21,10 @@ Measured over the committed corpus in factorio-blueprint-editor
 (test-blueprints, 16 files): 28,848 `quality` keys across those kinds, with
 4,589 next to entities. `strip-quality --scope entity` is the one that turns
 a book of legendary builds into something a fresh save can place.
+
+`replace` answers the other half of that: swapping an entity for cheaper ones
+without moving anything else, which needs the same two measurements - the axis
+parity a footprint implies, and how many smaller entities tile it.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import argparse
 import base64
 import collections
 import json
+import math
 import sys
 import zlib
 from typing import Any, Iterator
@@ -183,6 +188,169 @@ def bounds(document: dict[str, Any]) -> tuple[float, float, float, float] | None
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def blueprints(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield every blueprint object holding `entities`, books included."""
+    for _, node in walk(document):
+        if isinstance(node, dict) and "entities" in node:
+            yield node
+
+
+#: Tile footprints for the entities this tool is asked about most. A blueprint
+#: string does not record an entity's size - only its prototype does - so
+#: `replace` needs either a data.json (`--data`) or one of these. Only the
+#: prototypes below are guesses; anything else needs `--data`.
+FALLBACK_FOOTPRINTS: dict[str, tuple[int, int]] = {
+    "accumulator": (2, 2),
+    "big-electric-pole": (2, 2),
+    "cargo-bay": (4, 4),
+    "lightning-collector": (2, 2),
+    "lightning-rod": (1, 1),
+    "medium-electric-pole": (1, 1),
+    "roboport": (4, 4),
+    "small-electric-pole": (1, 1),
+    "substation": (2, 2),
+    "solar-panel": (3, 3),
+}
+
+
+class Footprints:
+    """Tile footprint lookup: `--data`'s collision boxes, else a fallback."""
+
+    def __init__(self, data: dict[str, Any] | None) -> None:
+        self._entities = (data or {}).get("entities", {})
+
+    def get(self, name: str) -> tuple[int, int]:
+        prototype = self._entities.get(name)
+        if prototype is not None:
+            box = prototype.get("collision_box")
+            if box:
+                # Collision boxes are inset by 0.15 on each side, so the tile
+                # footprint is the box plus 0.3, rounded.
+                width = box[1][0] - box[0][0] + 0.3
+                height = box[1][1] - box[0][1] + 0.3
+                return round(width), round(height)
+
+        fallback = FALLBACK_FOOTPRINTS.get(name)
+        if fallback is not None:
+            return fallback
+
+        raise ValueError(
+            f"don't know the size of {name!r}; pass --data pointing at a "
+            "factorio data.json (packages/exporter/data/output/data.json in "
+            "factorio-blueprint-editor), or add it to FALLBACK_FOOTPRINTS"
+        )
+
+
+def tile_box(position: dict[str, float], size: tuple[int, int], direction: int = 0) -> tuple[int, int, int, int]:
+    """The tiles an entity covers, as `(min_x, min_y, max_x, max_y)` inclusive.
+
+    A `W`-tile entity centred at `x` covers the `W` tiles starting at
+    `floor(x - W/2)`, which is why an odd footprint lands on a half tile and
+    an even one on a whole tile: that is the same statement.
+    """
+    width, height = size
+    # Directions 4 (east) and 12 (west) turn the footprint a quarter turn.
+    if direction in (4, 12):
+        width, height = height, width
+    min_x = math.floor(position["x"] - width / 2)
+    min_y = math.floor(position["y"] - height / 2)
+    return min_x, min_y, min_x + width - 1, min_y + height - 1
+
+
+def centres(minimum: int, maximum: int, size: int) -> list[float]:
+    """Centres of the `size`-wide cells tiling `minimum..maximum` inclusive.
+
+    `minimum + size/2` is an integer for an even `size` and a half tile for
+    an odd one, so whatever this returns already obeys the grid's parity rule.
+    """
+    span = maximum - minimum + 1
+    if span % size:
+        raise ValueError(
+            f"a {span}-tile span cannot be tiled by {size}-tile entities"
+        )
+    return [minimum + offset + size / 2 for offset in range(0, span, size)]
+
+
+def replace_entities(
+    document: dict[str, Any],
+    source_name: str,
+    target_name: str,
+    footprints: Footprints,
+    only: set[tuple[float, float]] | None = None,
+) -> tuple[int, int, list[str], set[int]]:
+    """Replace every `source_name` entity with `target_name` entities that tile
+    the same tiles. Returns `(replaced, added, notes, kept_numbers)`.
+
+    The source entity's number is kept for the first replacement, so every
+    wire that pointed at it still resolves. The rest get fresh numbers. A
+    target that cannot tile the source's box exactly is refused rather than
+    approximated: a blueprint that has quietly moved its own walls is worse
+    than one that failed to load.
+    """
+    replaced = 0
+    added = 0
+    notes: list[str] = []
+    kept_numbers: set[int] = set()
+
+    for blueprint in blueprints(document):
+        entities = blueprint["entities"]
+        targets = [
+            entity
+            for entity in entities
+            if entity.get("name") == source_name
+            and (only is None or (entity["position"]["x"], entity["position"]["y"]) in only)
+        ]
+        if not targets:
+            continue
+
+        source_size = footprints.get(source_name)
+        target_size = footprints.get(target_name)
+
+        next_number = max((entity["entity_number"] for entity in entities), default=0) + 1
+        for source in targets:
+            box = tile_box(source["position"], source_size, source.get("direction", 0))
+            min_x, min_y, max_x, max_y = box
+            xs = centres(min_x, max_x, target_size[0])
+            ys = centres(min_y, max_y, target_size[1])
+
+            for index, (x, y) in enumerate((x, y) for x in xs for y in ys):
+                entity = {
+                    "entity_number": source["entity_number"] if index == 0 else next_number,
+                    "name": target_name,
+                    "position": {"x": x, "y": y},
+                    "direction": source.get("direction", 0),
+                }
+                if index != 0:
+                    next_number += 1
+                    added += 1
+                    entities.append(entity)
+                else:
+                    # Replace in place, keeping the list order so a diff of the
+                    # JSON stays readable.
+                    entities[entities.index(source)] = entity
+                    kept_numbers.add(entity["entity_number"])
+            replaced += 1
+            notes.append(
+                f"  {source_name} at ({source['position']['x']:g},{source['position']['y']:g})"
+                f" -> {len(xs) * len(ys)}x {target_name}"
+                f" over x {min_x}..{max_x}, y {min_y}..{max_y}"
+            )
+
+    return replaced, added, notes, kept_numbers
+
+
+def wires_touching(document: dict[str, Any], numbers: set[int]) -> int:
+    """How many wire endpoints name one of `numbers`."""
+    count = 0
+    for blueprint in blueprints(document):
+        for wire in blueprint.get("wires", []):
+            if wire[0] in numbers:
+                count += 1
+            if wire[2] in numbers:
+                count += 1
+    return count
+
+
 def _read(path: str) -> str:
     if path == "-":
         return sys.stdin.read()
@@ -208,6 +376,54 @@ def _parse_scopes(value: str) -> set[str]:
     if unknown:
         raise SystemExit(f"unknown scope(s): {', '.join(sorted(unknown))}")
     return scopes
+
+
+def command_replace(args: argparse.Namespace) -> int:
+    data = None
+    if args.data:
+        with open(args.data, encoding="utf-8") as handle:
+            data = json.load(handle)
+    footprints = Footprints(data)
+
+    document = decode(_read(args.source))
+    if args.source_name == args.target_name:
+        raise ValueError("--from and --to name the same entity")
+
+    only = None
+    if args.at:
+        only = set()
+        for pair in args.at.split():
+            x, _, y = pair.partition(",")
+            only.add((float(x), float(y)))
+
+    replaced, added, notes, kept_numbers = replace_entities(
+        document, args.source_name, args.target_name, footprints, only
+    )
+    if not replaced:
+        raise ValueError(f"no {args.source_name} entities to replace")
+
+    # The two changes go together often enough - "I only have normal-quality
+    # rods" - that doing it here saves re-encoding the whole document twice.
+    dropped = 0
+    if args.strip_quality:
+        dropped = strip_quality(document, _parse_scopes(args.strip_quality))
+
+    kept = wires_touching(document, kept_numbers)
+    _write(args.output, encode(document))
+
+    plural = "" if replaced == 1 else "s"
+    print(
+        f"replaced {replaced} {args.source_name}{plural} with "
+        f"{replaced + added} {args.target_name} entities (+{added} new)",
+        file=sys.stderr,
+    )
+    for note in notes:
+        print(note, file=sys.stderr)
+    if dropped:
+        print(f"  removed {dropped} quality keys ({args.strip_quality})", file=sys.stderr)
+    if kept:
+        print(f"  {kept} wire endpoint(s) still name a replaced entity", file=sys.stderr)
+    return 0
 
 
 def command_info(args: argparse.Namespace) -> int:
@@ -317,6 +533,26 @@ def main(argv: list[str] | None = None) -> int:
     transcode.add_argument("-o", "--output")
     transcode.add_argument("--version", default=DEFAULT_VERSION)
     transcode.set_defaults(handler=command_transcode)
+
+    replace = subcommands.add_parser(
+        "replace",
+        help="swap an entity for smaller ones that tile the same tiles",
+    )
+    replace.add_argument("source", help="blueprint .txt file, or - for stdin")
+    replace.add_argument("--from", dest="source_name", required=True,
+                         help="entity to remove, e.g. lightning-collector")
+    replace.add_argument("--to", dest="target_name", required=True,
+                         help="entity to place, e.g. lightning-rod")
+    replace.add_argument("-o", "--output", help="write here instead of stdout")
+    replace.add_argument("--data",
+                         help="a factorio data.json, for entity sizes "
+                              "(packages/exporter/data/output/data.json)")
+    replace.add_argument("--at", metavar="X,Y X,Y ...",
+                         help="only replace the ones at these positions")
+    replace.add_argument("--strip-quality", metavar="SCOPES",
+                         help="also remove quality keys, same syntax as "
+                              "strip-quality --scope (e.g. entity, or all)")
+    replace.set_defaults(handler=command_replace)
 
     args = parser.parse_args(argv)
     try:

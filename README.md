@@ -26,6 +26,32 @@ python bpkit.py decode blueprint.txt -o blueprint.json
 python bpkit.py encode blueprint.json -o blueprint.txt
 ```
 
+## Replacing an entity
+
+`replace` swaps an entity for smaller ones that tile the same tiles, keeping
+every other position, number and wire untouched - so the result pastes
+straight over the original layout:
+
+```sh
+# The case this was written for: one legendary lightning collector becomes
+# four normal rods covering its exact 2x2 footprint, with quality dropped.
+python bpkit.py replace fulgora.txt \
+    --from lightning-collector --to lightning-rod --strip-quality entity \
+    -o fulgora-normal.txt
+```
+
+It refuses a pair that cannot tile exactly (a 2x2 collector cannot hold 3x3
+solar panels) rather than approximating, and only the first replacement keeps
+the source's entity number, so wires that named it still resolve.
+
+Entity sizes come from a `data.json` if you pass `--data`, otherwise from a
+small built-in table. Anything it does not know is an error, not a guess:
+
+```sh
+python bpkit.py replace bp.txt --from substation --to accumulator \
+    --data ../factorio-blueprint-editor/packages/exporter/data/output/data.json
+```
+
 ## Quality scopes
 
 `quality` appears on entities, on item filters, on icons, on circuit signals,
@@ -54,4 +80,8 @@ buildings in them are not yet craftable.
 - Input is tolerant: wrapped lines, the URL-safe alphabet and stray characters
   from a chat client all decode, and 16/16 test blueprints round-trip
   byte-identically.
+- Grid alignment is not a rule this tool invented: an entity whose footprint is
+  an odd number of tiles sits on a half tile (`x.5`), an even one on a whole
+  tile (`x.0`), per axis. Measured over 350k entities in the test corpus.
+  `replace` derives it from the size rather than being told.
 - Requires Python 3.10 or later. No dependencies.

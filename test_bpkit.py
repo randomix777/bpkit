@@ -150,6 +150,112 @@ def test_decode_is_tolerant():
     assert bpkit.decode(url_safe) == expected
 
 
+def collector_blueprint() -> dict:
+    """One 2x2 collector on a substation grid, the shape `replace` is for."""
+    return {"blueprint": {
+        "item": "blueprint",
+        "entities": [
+            {"entity_number": 1, "name": "substation", "position": {"x": 0, "y": 0}},
+            {"entity_number": 2, "name": "lightning-collector", "position": {"x": 2, "y": -2}},
+        ],
+        "wires": [[1, 5, 2, 5]],
+    }}
+
+
+def test_replace_tiles_the_same_tiles():
+    document = collector_blueprint()
+    footprints = bpkit.Footprints(None)
+
+    replaced, added, notes, kept = bpkit.replace_entities(
+        document, "lightning-collector", "lightning-rod", footprints
+    )
+
+    assert (replaced, added) == (1, 3)
+    assert kept == {2}, "the source number must be reused so its wire resolves"
+
+    rods = [e for b in bpkit.blueprints(document) for e in b["entities"]
+            if e["name"] == "lightning-rod"]
+    covered = set()
+    for rod in rods:
+        min_x, min_y, max_x, max_y = bpkit.tile_box(rod["position"], (1, 1))
+        covered |= {(x, y) for x in range(min_x, max_x + 1) for y in range(min_y, max_y + 1)}
+    assert covered == {(1, -3), (2, -3), (1, -2), (2, -2)} == {
+        (x, y) for x in range(1, 3) for y in range(-3, -1)
+    }
+
+
+def test_replace_obeys_grid_parity():
+    document = collector_blueprint()
+    bpkit.replace_entities(document, "lightning-collector", "lightning-rod",
+                            bpkit.Footprints(None))
+
+    for blueprint in bpkit.blueprints(document):
+        for entity in blueprint["entities"]:
+            size = bpkit.Footprints(None).get(entity["name"])
+            for axis in ("x", "y"):
+                want = 0.5 if size[0 if axis == "x" else 1] % 2 else 0.0
+                assert entity["position"][axis] % 1 == want, (entity, axis)
+
+
+def test_replace_refuses_a_size_that_does_not_tile():
+    # A 2x2 collector cannot be covered by 3x3 solar panels.
+    document = collector_blueprint()
+    document["blueprint"]["entities"].append(
+        {"entity_number": 3, "name": "solar-panel", "position": {"x": 10, "y": 10}}
+    )
+    try:
+        bpkit.replace_entities(document, "lightning-collector", "solar-panel",
+                                bpkit.Footprints(None))
+    except ValueError as error:
+        assert "cannot be tiled" in str(error)
+    else:
+        raise AssertionError("refused to raise on an impossible tiling")
+
+
+def test_replace_leaves_other_entities_alone():
+    document = collector_blueprint()
+    before = [dict(e) for b in bpkit.blueprints(document) for e in b["entities"]]
+    bpkit.replace_entities(document, "lightning-collector", "lightning-rod",
+                            bpkit.Footprints(None))
+    after = [dict(e) for b in bpkit.blueprints(document) for e in b["entities"]]
+
+    untouched = [e for e in after if e["entity_number"] == 1]
+    assert untouched == [e for e in before if e["entity_number"] == 1]
+
+
+def test_replace_only_at_a_position():
+    document = collector_blueprint()
+    document["blueprint"]["entities"].append(
+        {"entity_number": 3, "name": "lightning-collector", "position": {"x": 20, "y": 20}}
+    )
+    replaced, _, _, _ = bpkit.replace_entities(
+        document, "lightning-collector", "lightning-rod",
+        bpkit.Footprints(None), only={(2.0, -2.0)}
+    )
+    assert replaced == 1
+    names = [e["name"] for b in bpkit.blueprints(document) for e in b["entities"]]
+    assert names.count("lightning-collector") == 1, "the far one stays"
+
+
+def test_footprints_read_collision_boxes_including_the_inset():
+    data = {"entities": {
+        "lightning-rod": {"collision_box": [[-0.15, -0.15], [0.15, 0.15]]},
+        "substation": {"collision_box": [[-0.7, -0.7], [0.7, 0.7]]},
+    }}
+    footprints = bpkit.Footprints(data)
+    assert footprints.get("lightning-rod") == (1, 1)
+    assert footprints.get("substation") == (2, 2)
+
+
+def test_footprints_refuse_an_unknown_entity():
+    try:
+        bpkit.Footprints(None).get("no-such-entity")
+    except ValueError as error:
+        assert "don't know the size" in str(error)
+    else:
+        raise AssertionError("answered a size it cannot know")
+
+
 if __name__ == "__main__":
     failures = 0
     for name, function in sorted(globals().items()):
