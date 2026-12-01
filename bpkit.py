@@ -625,6 +625,191 @@ def command_snap(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_lint(args: argparse.Namespace) -> int:
+    """Check what a pasted copy of this blueprint will do.
+
+    Three failures that a blueprint string cannot show on its own, and that
+    only appear once it is placed twice:
+
+    - The declared grid disagrees with the spacing the contents repeat on, so
+      copies drift a little each time.
+    - A repeated entity lands too close to its own copy in the neighbouring
+      block. Symmetric layouts are the usual victim: a ring whose own gaps are
+      fine can still leave 3 tiles between its right edge and the next copy's
+      left edge.
+    - A rod's protection does not reach the structures it is supposed to cover.
+    """
+    data = None
+    if args.data:
+        with open(args.data, encoding="utf-8") as handle:
+            data = json.load(handle)
+    footprints = Footprints(data)
+
+    document = decode(_read(args.source))
+    failures = 0
+
+    def fail(message: str) -> None:
+        nonlocal failures
+        failures += 1
+        print(f"FAIL  {message}")
+
+    def ok(message: str) -> None:
+        print(f"ok    {message}")
+
+    # --- 1. the grid the contents imply --------------------------------
+    found = lattice_candidates(document)
+    declared = None
+    for blueprint in blueprints(document):
+        declared = blueprint.get("snap-to-grid")
+        break
+
+    best: dict[str, float] = {}
+    for axis in ("x", "y"):
+        options = [axes[axis] for axes in found.values() if axis in axes]
+        if not options:
+            continue
+        span = max(option[1] for option in options)
+        if any(span % option[0] for option in options):
+            continue
+        best[axis] = span
+
+    bounds = entity_bounds(document, footprints)
+    if declared is None and best:
+        fail(
+            "no snap-to-grid declared, but the contents repeat every "
+            + " and ".join(f"{axis} {value:g}" for axis, value in sorted(best.items()))
+            + " - copies will drift"
+        )
+    elif declared is not None:
+        wrong = [
+            f"{axis} declared {declared.get(axis):g} but the contents repeat every {value:g}"
+            for axis, value in best.items()
+            if declared.get(axis) != value
+        ]
+        if wrong:
+            for message in wrong:
+                fail(message)
+        else:
+            ok(f"snap-to-grid {declared.get('x'):g}x{declared.get('y'):g} matches the lattice")
+
+    # --- 2. spacing of repeated entities across the seam ---------------
+    period_x = (declared or {}).get("x") or best.get("x")
+    period_y = (declared or {}).get("y") or best.get("y")
+
+    by_name: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for _, entity in entities(document):
+        position = entity.get("position")
+        if position:
+            by_name[entity["name"]].append((position["x"], position["y"]))
+
+    minimum = args.min_spacing
+    for name, points in by_name.items():
+        if len(points) < 2 or period_x is None or period_y is None:
+            continue
+        closest = None
+        for a in points:
+            for b in points:
+                for kx in (-1, 0, 1):
+                    for ky in (-1, 0, 1):
+                        if (a[0], a[1]) == (b[0] + period_x * kx, b[1] + period_y * ky):
+                            continue
+                        distance = math.hypot(a[0] - (b[0] + period_x * kx),
+                                              a[1] - (b[1] + period_y * ky))
+                        if closest is None or distance < closest:
+                            closest = distance
+        if closest is None:
+            continue
+        if closest < minimum:
+            fail(
+                f"{name}: closest pair after tiling is {closest:.1f} tiles, "
+                f"under the {minimum:g} this run asked for"
+            )
+        else:
+            ok(f"{name}: closest pair after tiling is {closest:.1f} tiles")
+
+    # --- 3. does a rod cover what it is meant to protect ----------------
+    if args.reach:
+        reach = float(args.reach)
+        rods = [point for name in args.reach_from for point in by_name.get(name, [])]
+        if not rods:
+            fail(f"no {' or '.join(args.reach_from)} found to measure coverage from")
+        else:
+            protected = set()
+            for name, points in by_name.items():
+                if name in args.reach_from:
+                    continue
+                for x, y in points:
+                    try:
+                        size = footprints.get(name)
+                    except ValueError:
+                        continue
+                    min_x, min_y, max_x, max_y = tile_box({"x": x, "y": y}, size)
+                    protected |= {
+                        (tx, ty)
+                        for tx in range(min_x, max_x + 1)
+                        for ty in range(min_y, max_y + 1)
+                    }
+            worst, uncovered = 0.0, []
+            for tile in protected:
+                distance = min(
+                    math.hypot(tile[0] + 0.5 - (rx + period_x * kx),
+                               tile[1] + 0.5 - (ry + period_y * ky))
+                    for rx, ry in rods
+                    for kx in (-1, 0, 1) for ky in (-1, 0, 1)
+                )
+                worst = max(worst, distance)
+                if distance > reach:
+                    uncovered.append(tile)
+            if uncovered:
+                fail(
+                    f"{len(uncovered)} protected tile(s) out of reach of a "
+                    f"{args.reach_from[0]}; furthest {worst:.2f} of {reach:g}"
+                )
+            else:
+                ok(f"coverage: every protected tile within {worst:.2f} of {reach:g}")
+
+    if bounds:
+        width = bounds["x"][1] - bounds["x"][0] + 1
+        height = bounds["y"][1] - bounds["y"][0] + 1
+        print(f"      bounds {width} x {height} tiles")
+
+    return 1 if failures else 0
+
+
+def command_grid(args: argparse.Namespace) -> int:
+    """Explain the three snapping fields, the way the game measures them.
+
+    Taken from factorio-blueprint-editor's oracle fixture
+    `tools/oracle/fixtures/blueprint-snapping.json`, recorded against Factorio
+    2.0.77: the game writes `snap-to-grid` when a grid is set, writes
+    `position-relative-to-grid` only under absolute snapping, and omits each
+    field at its own default. The editor's `Blueprint.ts` encodes that same
+    finding; this prints it.
+    """
+    print("snap-to-grid        the tile size a copy steps by. Both width and")
+    print("                    height are given; 36x36 means one copy starts 36")
+    print("                    tiles right and down of the last.")
+    print()
+    print("position-relative-to-grid")
+    print("                    ONLY written under absolute snapping. It is the")
+    print("                    anchor: which world tile the grid's origin sits on.")
+    print("                    Relative snapping omits it and anchors the grid")
+    print("                    to wherever you click.")
+    print()
+    print("absolute-snapping   true  - the grid is tied to the world, so a copy")
+    print("                             placed beside another lands on the same")
+    print("                             lattice wherever the base is.")
+    print("                    false - the grid hangs off the position of the")
+    print("                             copy you dragged out. Two copies can land")
+    print("                             on different lattices.")
+    print()
+    print("A blueprint showing 1 and 2 under X and Y is an anchor, not a size.")
+    print("The size is the 36x36 above it. Any anchor is equivalent as long as")
+    print("the size matches the spacing the contents repeat on - which is what")
+    print("`bpkit.py snap --check` measures.")
+    return 0
+
+
 def command_info(args: argparse.Namespace) -> int:
     document = decode(_read(args.source))
     counts = quality_sites(document)
@@ -764,6 +949,33 @@ def main(argv: list[str] | None = None) -> int:
     snap.add_argument("--check", action="store_true",
                       help="report only; exit 1 when the grid is wrong")
     snap.set_defaults(handler=command_snap)
+
+    lint = subcommands.add_parser(
+        "lint",
+        help="check a blueprint for faults that only appear once copied",
+    )
+    lint.add_argument("source", help="blueprint .txt file, or - for stdin")
+    lint.add_argument("--data", help="a factorio data.json, for entity sizes")
+    lint.add_argument(
+        "--min-spacing", type=float, default=0.0,
+        help="fail when a repeated entity's copies come closer than this",
+    )
+    lint.add_argument(
+        "--reach", type=float,
+        help="fail when a protected tile is further than this from a rod",
+    )
+    lint.add_argument(
+        "--reach-from", nargs="+", default=["lightning-rod"],
+        metavar="NAME",
+        help="the entity that does the protecting (default: lightning-rod)",
+    )
+    lint.set_defaults(handler=command_lint)
+
+    grid = subcommands.add_parser(
+        "grid",
+        help="explain snap-to-grid, absolute and relative snapping",
+    )
+    grid.set_defaults(handler=command_grid)
 
     args = parser.parse_args(argv)
     try:

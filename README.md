@@ -83,6 +83,53 @@ The fix writes `snap-to-grid` 36x36 with absolute snapping, so copies step
 exactly one block. A bounds/period mismatch on its own is not reported as a
 fault: a blueprint is normally wider than the lattice it repeats on.
 
+## Linting a blueprint for copy faults
+
+Some faults are invisible in one copy and appear the moment it is pasted
+twice. `lint` checks for those, and exits 1 so it can gate CI:
+
+```sh
+python bpkit.py lint base.txt --data data.json --min-spacing 12 --reach 15
+```
+
+```text
+ok    snap-to-grid 36x36 matches the lattice
+ok    substation: closest pair after tiling is 18.0 tiles
+ok    roboport: closest pair after tiling is 36.0 tiles
+ok    lightning-rod: closest pair after tiling is 17.0 tiles
+ok    coverage: every protected tile within 12.73 of 15
+      bounds 40 x 42 tiles
+```
+
+The seam check is the one that matters most. Two rods 34 tiles apart inside
+one copy look fine, but a 36-tile grid makes the right one and the next copy's
+left one 2 tiles apart:
+
+```text
+FAIL  lightning-rod: closest pair after tiling is 2.0 tiles, under the 12 asked for
+```
+
+## What the snapping fields mean
+
+`python bpkit.py grid` prints this:
+
+- **`snap-to-grid`** - the tile size a copy steps by. `36x36` means the next
+  copy starts 36 tiles right and down.
+- **`position-relative-to-grid`** - the *anchor*, not a size: which world tile
+  the grid's origin sits on. Written only under absolute snapping; relative
+  snapping omits it and hangs the grid off wherever you click.
+- **`absolute-snapping`** - `true` ties the grid to the world, so a copy lands
+  on the same lattice wherever the base is. `false` hangs it off the copy you
+  dragged out, so two copies can end up on different lattices.
+
+A blueprint showing `X 1, Y 2` is an anchor. Any anchor is equivalent as long
+as the size matches the spacing the contents repeat on - which is exactly what
+`snap --check` measures.
+
+Fields omitted at their defaults, per Factorio 2.0.77 in factorio-blueprint-
+editor's `tools/oracle/fixtures/blueprint-snapping.json`: a grid with no
+declared size, absolute snapping false, an anchor of `{0, 0}`.
+
 ## Quality scopes
 
 `quality` appears on entities, on item filters, on icons, on circuit signals,

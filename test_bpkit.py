@@ -366,6 +366,74 @@ def test_snap_writes_a_grid_that_it_then_accepts():
                 os.unlink(path)
 
 
+def _lint_with(document: dict, *extra: str) -> int:
+    import os
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as handle:
+        handle.write(bpkit.encode(document))
+        path = handle.name
+    try:
+        return bpkit.main(["lint", path, *extra])
+    finally:
+        os.unlink(path)
+
+
+def test_lint_passes_a_matching_grid():
+    document = grid_blueprint({"x": 36, "y": 36})
+    assert _lint_with(document, "--min-spacing", "12") == 0
+
+
+def test_lint_catches_missing_grid():
+    document = grid_blueprint(None)
+    assert _lint_with(document) == 1
+
+
+def test_lint_catches_a_seam_collision():
+    # Two substations 36 apart are fine; add a pair 2 tiles apart and the
+    # tiled copies collide.
+    document = grid_blueprint({"x": 36, "y": 36})
+    document["blueprint"]["entities"] += [
+        {"entity_number": 30, "name": "lightning-rod", "position": {"x": -1.5, "y": 30.5}},
+        {"entity_number": 31, "name": "lightning-rod", "position": {"x": 0.5, "y": 30.5}},
+    ]
+    assert _lint_with(document, "--min-spacing", "12") == 1
+
+
+def test_lint_sees_the_seam_between_copies():
+    # The bug this was written for: two rods 34 apart inside one copy are
+    # fine alone, but the right one and the next copy's left one are 2 apart.
+    document = grid_blueprint({"x": 36, "y": 36})
+    document["blueprint"]["entities"] += [
+        {"entity_number": 30, "name": "lightning-rod", "position": {"x": -17.5, "y": 30.5}},
+        {"entity_number": 31, "name": "lightning-rod", "position": {"x": 16.5, "y": 30.5}},
+    ]
+    # 34 apart within the copy...
+    assert abs(-17.5 - 16.5) == 34.0
+    # ...but 36 - 34 = 2 across the seam.
+    assert _lint_with(document, "--min-spacing", "12") == 1
+
+
+def test_grid_command_explains_without_error():
+    assert bpkit.main(["grid"]) == 0
+
+
+def test_lint_coverage():
+    document = {
+        "blueprint": {
+            "item": "blueprint",
+            "snap-to-grid": {"x": 36, "y": 36},
+            "entities": [
+                {"entity_number": 1, "name": "substation", "position": {"x": 0, "y": 0}},
+                {"entity_number": 2, "name": "lightning-rod", "position": {"x": 0.5, "y": 0.5}},
+            ],
+        }
+    }
+    assert _lint_with(document, "--reach", "15") == 0
+    assert _lint_with(document, "--reach", "0.4") == 1
+
+
 if __name__ == "__main__":
     failures = 0
     for name, function in sorted(globals().items()):
