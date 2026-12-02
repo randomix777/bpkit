@@ -31,6 +31,12 @@ declares no `snap-to-grid` gets tiled on its bounding box, and since corner
 entities overhang that box by a couple of tiles, every pasted copy lands a
 little short. Two tiles per copy is enough to put a lightning rod on its
 neighbour, and nothing in the string says so.
+
+`verify` is the fourth and the one to reach for first: it hands the string to
+the real game and reports its verdict. Everything above checks that a document
+is shaped like a blueprint; only the game knows whether it will load. A fluid
+name in a requester chest's filters passes every local check and makes the whole
+book fail to import, which is exactly why this exists.
 """
 
 from __future__ import annotations
@@ -41,7 +47,12 @@ import collections
 import functools
 import json
 import math
+import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zlib
 from typing import Any, Iterator
 
@@ -811,6 +822,187 @@ def command_grid(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_verify(args: argparse.Namespace) -> int:
+    """Import a blueprint string with the real game and report its verdict.
+
+    The game's `LuaItemStack.import_stack` returns 0 on a clean import, -1 when
+    it imported but had to drop or adjust something, and 1 when it failed
+    outright. That is the only authority on whether a string is valid: the
+    JSON can match the schema and still be refused, which is exactly how a
+    fluid name in a requester chest's filters slipped through every check here
+    and made the whole book fail to import.
+
+    This runs the game headless against a throwaway user directory and a
+    throwaway mod, so the player's own profile, mods and blueprints are never
+    touched.
+    """
+    binary = args.factorio or _find_factorio()
+    if binary is None:
+        raise ValueError(
+            "no Factorio binary found; pass --factorio PATH"
+        )
+
+    document = decode(_read(args.source))
+    targets = _verify_targets(document, args.per_stage)
+    if not targets:
+        raise ValueError("nothing to verify")
+
+    with tempfile.TemporaryDirectory(prefix="bpkit-verify-") as directory:
+        mods = os.path.join(directory, "mods")
+        os.makedirs(os.path.join(mods, "bpcheck"))
+        with open(os.path.join(mods, "bpcheck", "info.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "bpcheck",
+                "version": "0.0.1",
+                "title": "bpcheck",
+                "author": "bpkit",
+                "factorio_version": "2.1",
+                "dependencies": ["base"],
+            }, handle)
+
+        # One Lua literal per target, escaped by json.dumps - a blueprint string
+        # is base64 so it contains no quotes, but the labels do.
+        entries = ",\n".join(
+            f"  [{json.dumps(label)}] = {json.dumps(value)}"
+            for label, value in targets
+        )
+        control = f"""local STRINGS = {{
+{entries}
+}}
+
+local function run()
+    local out = {{}}
+    local inventory = game.create_inventory(1)
+    for label, source in pairs(STRINGS) do
+        local stack = inventory[1]
+        stack.clear()
+        local ok, code = pcall(function() return stack.import_stack(source) end)
+        if not ok then
+            table.insert(out, label .. "\\tERROR\\t" .. tostring(code))
+        else
+            table.insert(out, label .. "\\t" .. tostring(code))
+        end
+    end
+    helpers.write_file("result.tsv", table.concat(out, "\\n") .. "\\n")
+end
+
+script.on_init(function()
+    local ok, err = pcall(run)
+    if not ok then
+        helpers.write_file("result.tsv", "FATAL\\tERROR\\t" .. tostring(err) .. "\\n")
+    end
+    script.finish_test(true)
+end)
+"""
+        with open(os.path.join(mods, "bpcheck", "control.lua"), "w", encoding="utf-8") as handle:
+            handle.write(control)
+
+        scenario = os.path.join(directory, "scenarios", "bpcheck")
+        os.makedirs(scenario)
+        with open(os.path.join(scenario, "control.lua"), "w", encoding="utf-8") as handle:
+            handle.write("script.on_init(function() end)\n")
+
+        config = os.path.join(directory, "config.ini")
+        with open(config, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[path]\n"
+                "read-data=__PATH__system-read-data__\n"
+                f"write-data={directory}\n"
+            )
+
+        completed = subprocess.run(
+            [binary, "--config", config, "--mod-directory", mods,
+             "--test-scenario", "bpcheck", "--test-ticks", "120"],
+            capture_output=True, text=True, timeout=300,
+        )
+
+        result_path = os.path.join(directory, "script-output", "result.tsv")
+        if not os.path.exists(result_path):
+            tail = (completed.stdout or "")[-1500:] + (completed.stderr or "")[-500:]
+            raise ValueError(f"the game produced no result; output was:\n{tail}")
+        with open(result_path, encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+
+    # 0 clean, -1 imported with changes, 1 refused, ERROR means the call threw.
+    failures = 0
+    for line in sorted(lines):
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        label, code = parts[0], parts[1]
+        detail = parts[2] if len(parts) > 2 else ""
+        if code == "0":
+            print(f"ok      {label}")
+        elif code == "-1":
+            failures += 1
+            print(f"CHANGED {label}  (imported but something was dropped or moved)")
+        else:
+            failures += 1
+            print(f"FAILED  {label}  code={code} {detail}")
+
+    if failures:
+        print(f"\n{failures} target(s) did not import cleanly")
+        return 1
+    print("\nall targets imported cleanly")
+    return 0
+
+
+def _find_factorio() -> str | None:
+    """Locate a Factorio binary: $FACTORIO_BIN, then the usual Steam paths."""
+    override = os.environ.get("FACTORIO_BIN")
+    if override and os.path.exists(override):
+        return override
+
+    candidates = [
+        r"D:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\Factorio.exe",
+        r"C:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\Factorio.exe",
+        r"C:\Program Files\Steam\steamapps\common\Factorio\bin\x64\Factorio.exe",
+        "/Applications/factorio.app/Contents/MacOS/factorio",
+        os.path.expanduser("~/.steam/steam/steamapps/common/Factorio/bin/x64/factorio"),
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+
+    # Last resort: ask Steam where it keeps its library folders.
+    for root in (r"C:\Program Files (x86)\Steam", "D:/SteamLibrary", "C:/Program Files/Steam"):
+        library = os.path.join(root, "steamapps", "common", "Factorio", "bin", "x64", "Factorio.exe")
+        if os.path.exists(library):
+            return library
+    return None
+
+
+def _verify_targets(document: dict[str, Any], per_stage: bool) -> list[tuple[str, str]]:
+    """The `(label, blueprint string)` pairs to hand to the game.
+
+    With `--per-stage` a book is opened up and each entry verified on its own,
+    so a failure names the stage rather than the whole book. The book itself is
+    always verified first: a book can import while a single stage inside it
+    cannot, and that difference is the useful part of the answer.
+    """
+    targets: list[tuple[str, str]] = [("document", encode(document))]
+
+    if not per_stage:
+        return targets
+
+    book = document.get("blueprint_book")
+    if not isinstance(book, dict):
+        return targets
+
+    for entry in book.get("blueprints", []):
+        index = entry.get("index")
+        if "blueprint" in entry:
+            inner = entry["blueprint"]
+            label = inner.get("label") or f"entry {index}"
+            targets.append((f"slot {index}: {label}", encode({"blueprint": inner})))
+        elif "blueprint_book" in entry:
+            inner = entry["blueprint_book"]
+            label = inner.get("label") or f"entry {index}"
+            targets.append((f"slot {index}: {label} (book)",
+                            encode({"blueprint_book": inner})))
+    return targets
+
+
 def command_info(args: argparse.Namespace) -> int:
     document = decode(_read(args.source))
     counts = quality_sites(document)
@@ -971,6 +1163,23 @@ def main(argv: list[str] | None = None) -> int:
         help="the entity that does the protecting (default: lightning-rod)",
     )
     lint.set_defaults(handler=command_lint)
+
+    verify = subcommands.add_parser(
+        "verify",
+        help="import the string with the real game and report its verdict",
+    )
+    verify.add_argument("source", help="blueprint .txt file, or - for stdin")
+    verify.add_argument(
+        "--factorio",
+        help="path to the Factorio binary (default: $FACTORIO_BIN, then the "
+             "usual Steam locations)",
+    )
+    verify.add_argument(
+        "--per-stage", action="store_true",
+        help="open a book and verify each entry separately, so a failure "
+             "names the stage",
+    )
+    verify.set_defaults(handler=command_verify)
 
     grid = subcommands.add_parser(
         "grid",

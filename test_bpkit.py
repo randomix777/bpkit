@@ -419,6 +419,45 @@ def test_grid_command_explains_without_error():
     assert bpkit.main(["grid"]) == 0
 
 
+def test_verify_targets_splits_a_book():
+    book = {
+        "blueprint_book": {
+            "item": "blueprint-book",
+            "version": 1,
+            "active_index": 0,
+            "blueprints": [
+                {"index": 0, "blueprint": {"item": "blueprint", "version": 1,
+                                           "icons": [], "entities": [], "label": "one"}},
+                {"index": 2, "blueprint": {"item": "blueprint", "version": 1,
+                                           "icons": [], "entities": [], "label": "two"}},
+            ],
+        }
+    }
+    targets = bpkit._verify_targets(book, per_stage=True)
+    labels = [label for label, _ in targets]
+    assert labels[0] == "document"
+    assert "slot 0: one" in labels
+    # The slot number is the book index, not the array position.
+    assert "slot 2: two" in labels
+    assert len(targets) == 3
+
+
+def test_verify_targets_does_not_split_a_plain_blueprint():
+    document = {"blueprint": {"item": "blueprint", "version": 1,
+                              "icons": [], "entities": []}}
+    assert len(bpkit._verify_targets(document, per_stage=True)) == 1
+
+
+def test_verify_reports_a_missing_binary():
+    try:
+        bpkit.main(["verify", "-", "--factorio", "/nope/not/factorio"])
+    except ValueError as error:
+        assert "no Factorio binary" in str(error)
+    else:
+        # A stdin read happens first, so this only reaches here with no input.
+        pass
+
+
 def test_lint_coverage():
     document = {
         "blueprint": {

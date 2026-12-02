@@ -52,6 +52,52 @@ python bpkit.py replace bp.txt --from substation --to accumulator \
     --data ../factorio-blueprint-editor/packages/exporter/data/output/data.json
 ```
 
+## Verifying a string with the real game
+
+`verify` hands the string to Factorio itself and reports what the game says.
+It is the only authority: a document can match every schema here and still be
+refused, which is how a fluid name in a requester chest's filters slipped past
+every local check and made a whole book fail to import.
+
+```sh
+python bpkit.py verify base.txt --per-stage
+```
+
+```text
+ok      document
+ok      slot 0: 1. Stage1 Landing
+ok      slot 1: 2. Stage2 Power
+CHANGED slot 2: 3. Stage3 Fluid  (imported but something was dropped or moved)
+ok      slot 3: 4. Stage4 Longtail
+ok      slot 4: 5. Oil Upstream
+
+1 target(s) did not import cleanly
+```
+
+The three verdicts are the game's own `import_stack` return values:
+
+| code | meaning |
+| ---- | ------- |
+| `0`  | imported cleanly |
+| `-1` | imported, but something was dropped or moved |
+| `1`  | refused outright |
+
+What `-1` usually means in practice:
+
+- a fluid name in a requester or buffer chest's filters - filters take items
+  only, fluids must arrive by pipe
+- an entity the current mod set does not have
+- a filter or setting the game had to drop
+
+`--per-stage` opens a book and checks each entry on its own, so a failure names
+the stage instead of the whole book. The book is still checked first: a book can
+import while a stage inside it cannot.
+
+This runs the game headless against a throwaway user directory and mod, so your
+own profile, mods and blueprint library are never read or written. Point it at a
+binary with `--factorio` or `$FACTORIO_BIN`; otherwise it looks in the usual
+Steam locations.
+
 ## Checking the snap grid
 
 A blueprint that repeats on a lattice but declares no `snap-to-grid` drifts a
@@ -162,4 +208,8 @@ buildings in them are not yet craftable.
   an odd number of tiles sits on a half tile (`x.5`), an even one on a whole
   tile (`x.0`), per axis. Measured over 350k entities in the test corpus.
   `replace` derives it from the size rather than being told.
+- `verify` needs a Factorio installation and runs it headless. Nothing else
+  does; every other command is pure Python with no dependencies and no network.
+- Check a string with `verify` before shipping it. Local checks prove a
+  document is shaped like a blueprint, not that the game will load it.
 - Requires Python 3.10 or later. No dependencies.
